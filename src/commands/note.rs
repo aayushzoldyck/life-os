@@ -1,7 +1,6 @@
-use std::io::{self, Write};
-
 use anyhow::{Context, Result};
 
+use super::{confirm, local_time};
 use crate::cli::NoteCommand;
 use crate::database::Database;
 use crate::models::Note;
@@ -21,6 +20,12 @@ pub fn run(command: NoteCommand, database: &Database) -> Result<()> {
         NoteCommand::List => {
             let notes = service.list_notes().context("Failed to list notes")?;
             print_note_list(&notes);
+        }
+        NoteCommand::Search { text } => {
+            let notes = service
+                .search_notes(&text)
+                .context("Failed to search notes")?;
+            print_search_results(&notes, text.trim());
         }
         NoteCommand::Show { id } => {
             let note = service.get_note(id).context("Failed to show note")?;
@@ -62,28 +67,54 @@ fn print_note_list(notes: &[Note]) {
     }
 }
 
+fn print_search_results(notes: &[Note], text: &str) {
+    match notes.len() {
+        0 => {
+            println!("No notes match \"{text}\".");
+            return;
+        }
+        1 => println!("1 note matches \"{text}\":"),
+        count => println!("{count} notes match \"{text}\":"),
+    }
+
+    for note in notes {
+        println!("{:>4}  {}", note.id, note.title);
+        // When the title doesn't explain the match, show where it is.
+        if !contains_ignoring_case(&note.title, text)
+            && let Some(line) = matching_line(&note.content, text)
+        {
+            println!("        {line}");
+        }
+    }
+}
+
+/// The first content line containing `text`, trimmed and shortened.
+fn matching_line(content: &str, text: &str) -> Option<String> {
+    const MAX_CHARS: usize = 70;
+
+    let line = content
+        .lines()
+        .find(|line| contains_ignoring_case(line, text))?
+        .trim();
+    if line.chars().count() <= MAX_CHARS {
+        return Some(line.to_string());
+    }
+    let short: String = line.chars().take(MAX_CHARS).collect();
+    Some(format!("{short}..."))
+}
+
+/// Same matching rule as the database search: ASCII letter case is ignored.
+fn contains_ignoring_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+}
+
 fn print_note_details(note: &Note) {
     println!("ID:      {}", note.id);
     println!("Title:   {}", note.title);
-    println!("Created: {}", note.created_at);
-    println!("Updated: {}", note.updated_at);
+    println!("Created: {}", local_time(&note.created_at));
+    println!("Updated: {}", local_time(&note.updated_at));
     println!();
     println!("{}", note.content);
-}
-
-/// Asks a yes/no question on the terminal. Only "y" or "yes" count as yes;
-/// anything else, including just pressing Enter, means no.
-fn confirm(question: &str) -> Result<bool> {
-    print!("{question} [y/N] ");
-    io::stdout()
-        .flush()
-        .context("Failed to show confirmation prompt")?;
-
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .context("Failed to read confirmation")?;
-
-    let answer = answer.trim().to_lowercase();
-    Ok(answer == "y" || answer == "yes")
 }

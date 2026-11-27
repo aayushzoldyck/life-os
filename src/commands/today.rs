@@ -29,9 +29,13 @@ fn print_dashboard(dashboard: &DailyDashboard) {
 
     println!("TASKS");
     println!("{RULE}");
-    println!("Total:       {}", dashboard.tasks.total);
-    println!("Completed:   {}", dashboard.tasks.completed);
-    println!("Pending:     {}", dashboard.tasks.pending());
+    println!("Total tasks:      {}", dashboard.tasks.total);
+    println!("Completed:        {}", dashboard.tasks.completed);
+    println!("Pending:          {}", dashboard.tasks.pending());
+    println!("Completed today:  {}", dashboard.tasks_today.completed);
+    println!("Created today:    {}", dashboard.tasks_today.created);
+    println!("Due today:        {}", dashboard.tasks_due_today);
+    println!("Overdue:          {}", dashboard.tasks_overdue);
     println!();
 
     println!("HABITS");
@@ -51,9 +55,15 @@ fn print_dashboard(dashboard: &DailyDashboard) {
 
     println!("DAILY SUMMARY");
     println!("{RULE}");
-    println!("Tasks completed:  {}", dashboard.tasks.completion());
-    println!("Habits completed: {}", dashboard.habits_done());
+    println!("Tasks completed today: {}", dashboard.tasks_today.completed);
+    println!("Habits completed:      {}", dashboard.habits_done());
     println!("{}", summary_message(dashboard));
+    if dashboard.tasks_overdue > 0 {
+        println!(
+            "{} task(s) overdue. See them with: life task list --overdue",
+            dashboard.tasks_overdue
+        );
+    }
     println!();
     println!("{WIDE_RULE}");
 }

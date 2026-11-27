@@ -12,6 +12,9 @@ pub enum NoteError {
     #[error("note content cannot be empty")]
     EmptyContent,
 
+    #[error("search text cannot be empty")]
+    EmptySearch,
+
     #[error("note {0} does not exist")]
     NotFound(i64),
 
@@ -45,6 +48,16 @@ impl<'a> NoteService<'a> {
 
     pub fn list_notes(&self) -> Result<Vec<Note>, NoteError> {
         Ok(self.repository.list()?)
+    }
+
+    /// Notes whose title or content contains `text` (surrounding whitespace
+    /// ignored; ASCII letter case ignored), oldest first.
+    pub fn search_notes(&self, text: &str) -> Result<Vec<Note>, NoteError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(NoteError::EmptySearch);
+        }
+        Ok(self.repository.search(text)?)
     }
 
     pub fn get_note(&self, id: i64) -> Result<Note, NoteError> {
@@ -123,8 +136,7 @@ mod tests {
         assert_eq!(note.id, 1);
         assert_eq!(note.title, "Shopping");
         assert_eq!(note.content, "Buy milk and eggs");
-        assert!(!note.created_at.is_empty());
-        assert!(!note.updated_at.is_empty());
+        assert_eq!(note.created_at, note.updated_at);
     }
 
     #[test]
@@ -201,6 +213,66 @@ mod tests {
         let created = service.add_note("My first note", None).unwrap();
 
         assert_eq!(service.get_note(created.id).unwrap(), created);
+    }
+
+    // ---- search ----
+
+    #[test]
+    fn search_matches_title_or_content_ignoring_ascii_case() {
+        let database = test_database();
+        let service = NoteService::new(database.connection());
+        service
+            .add_note("Borrow checker", Some("Rust ideas"))
+            .unwrap();
+        service
+            .add_note("Learn RUST macros", Some("Weekend"))
+            .unwrap();
+        service.add_note("Buy milk", Some("Shopping")).unwrap();
+
+        let ids: Vec<i64> = service
+            .search_notes("  rust ")
+            .unwrap()
+            .iter()
+            .map(|note| note.id)
+            .collect();
+
+        assert_eq!(ids, [1, 2]);
+        assert!(service.search_notes("python").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_treats_like_wildcards_literally() {
+        let database = test_database();
+        let service = NoteService::new(database.connection());
+        service.add_note("100% done", None).unwrap();
+        service.add_note("snake_case", None).unwrap();
+        service.add_note("plain text", None).unwrap();
+
+        let titles = |query: &str| -> Vec<String> {
+            service
+                .search_notes(query)
+                .unwrap()
+                .into_iter()
+                .map(|note| note.title)
+                .collect()
+        };
+
+        assert_eq!(titles("%"), ["100% done"]);
+        assert_eq!(titles("_"), ["snake_case"]);
+        assert!(titles(r"\").is_empty());
+    }
+
+    #[test]
+    fn search_rejects_empty_text() {
+        let database = test_database();
+        let service = NoteService::new(database.connection());
+
+        for query in ["", "   "] {
+            assert!(matches!(
+                service.search_notes(query),
+                Err(NoteError::EmptySearch)
+            ));
+        }
     }
 
     // ---- editing ----
@@ -295,8 +367,8 @@ mod tests {
         let database = test_database();
         let tasks = TaskService::new(database.connection());
         let notes = NoteService::new(database.connection());
-        tasks.add_task("Study Rust").unwrap();
-        tasks.add_task("Build LifeOS").unwrap();
+        tasks.add_task("Study Rust", None).unwrap();
+        tasks.add_task("Build LifeOS", None).unwrap();
         tasks.complete_task(1).unwrap();
         let tasks_before = tasks.list_tasks().unwrap();
 

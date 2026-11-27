@@ -72,3 +72,47 @@ pub fn backdate_habit(database: &super::Database, id: i64, days: u32) {
         )
         .expect("backdating a test habit should succeed");
 }
+
+/// Converts a local date-time to the UTC text format LifeOS stores,
+/// e.g. `2026-11-27T08:30:00.000Z`.
+pub fn utc_text(local: chrono::NaiveDateTime) -> String {
+    use chrono::TimeZone;
+
+    chrono::Local
+        .from_local_datetime(&local)
+        .single()
+        .expect("test times must not fall in a daylight-saving gap")
+        .with_timezone(&chrono::Utc)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// Rewrites task `id` as if it had been created at `created` and completed
+/// at `completed` (`None` = pending), both given as *local* date-times.
+/// `updated_at` is set to the later of the two.
+pub fn set_task_times(
+    database: &super::Database,
+    id: i64,
+    created: chrono::NaiveDateTime,
+    completed: Option<chrono::NaiveDateTime>,
+) {
+    let created_at = utc_text(created);
+    let completed_at = completed.map(utc_text);
+    let updated_at = completed_at.clone().unwrap_or_else(|| created_at.clone());
+
+    database
+        .connection()
+        .execute(
+            "UPDATE tasks
+             SET created_at = ?2, updated_at = ?3, completed_at = ?4, completed = ?5
+             WHERE id = ?1",
+            rusqlite::params![
+                id,
+                created_at,
+                updated_at,
+                completed_at,
+                completed.is_some()
+            ],
+        )
+        .expect("setting test task times should succeed");
+}

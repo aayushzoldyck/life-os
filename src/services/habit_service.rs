@@ -17,7 +17,10 @@ pub enum HabitError {
     #[error("habit {0} does not exist")]
     NotFound(i64),
 
-    #[error("habit {0} is archived and cannot be checked in")]
+    #[error(
+        "habit {0} is archived, so its check-ins can't change. \
+         Restore it first with: life habit unarchive {0}"
+    )]
     Archived(i64),
 
     #[error("database operation failed")]
@@ -77,17 +80,42 @@ impl<'a> HabitService<'a> {
     /// Returns `false` (not an error) if it was already checked in today.
     /// Archived habits cannot be checked in.
     pub fn check_in(&self, id: i64, today: NaiveDate) -> Result<bool, HabitError> {
-        let habit = self.get_habit(id)?;
-        if habit.archived {
-            return Err(HabitError::Archived(id));
-        }
-
+        self.require_active(id)?;
         Ok(self.repository.check_in(id, today)?)
+    }
+
+    /// Removes the habit's check-in for `today` (the local calendar day).
+    ///
+    /// Returns `false` (not an error) if there was no check-in today. Only
+    /// today's check-in can be removed, so earlier days are never touched.
+    /// Like checking in, this is refused for archived habits.
+    pub fn undo_check_in(&self, id: i64, today: NaiveDate) -> Result<bool, HabitError> {
+        self.require_active(id)?;
+        Ok(self.repository.delete_check_in(id, today)?)
     }
 
     /// Archives a habit, keeping its history. Archiving twice is harmless.
     pub fn archive_habit(&self, id: i64) -> Result<Habit, HabitError> {
-        self.repository.archive(id)?.ok_or(HabitError::NotFound(id))
+        self.repository
+            .set_archived(id, true)?
+            .ok_or(HabitError::NotFound(id))
+    }
+
+    /// Makes an archived habit active again, with the same ID and full
+    /// history. Restoring an active habit is harmless.
+    pub fn unarchive_habit(&self, id: i64) -> Result<Habit, HabitError> {
+        self.repository
+            .set_archived(id, false)?
+            .ok_or(HabitError::NotFound(id))
+    }
+
+    /// Fails unless the habit exists and is not archived.
+    fn require_active(&self, id: i64) -> Result<Habit, HabitError> {
+        let habit = self.get_habit(id)?;
+        if habit.archived {
+            return Err(HabitError::Archived(id));
+        }
+        Ok(habit)
     }
 }
 
@@ -275,7 +303,207 @@ mod tests {
         ));
     }
 
+    // ---- unarchiving ----
+
+    #[test]
+    fn unarchive_restores_the_same_habit_with_its_history() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", Some("20 pages")).unwrap();
+        service.check_in(habit.id, days_ago(1)).unwrap();
+        service.check_in(habit.id, today()).unwrap();
+        service.archive_habit(habit.id).unwrap();
+        assert!(service.list_habits().unwrap().is_empty());
+
+        let restored = service.unarchive_habit(habit.id).unwrap();
+
+        // Same habit, not a new one: only the archived flag changed.
+        assert_eq!(restored, habit);
+        assert_eq!(service.list_habits().unwrap(), [restored]);
+        let summary = service.habit_summary(habit.id, today()).unwrap();
+        assert_eq!(summary.dates, [days_ago(1), today()]);
+        assert_eq!(summary.current_streak, 2);
+        // Check-ins work again once restored.
+        assert!(!service.check_in(habit.id, today()).unwrap());
+    }
+
+    #[test]
+    fn unarchive_of_active_habit_changes_nothing() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+
+        assert_eq!(service.unarchive_habit(habit.id).unwrap(), habit);
+        assert_eq!(service.list_habits().unwrap(), [habit]);
+    }
+
+    #[test]
+    fn unarchive_reports_missing_habit() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+
+        assert!(matches!(
+            service.unarchive_habit(42),
+            Err(HabitError::NotFound(42))
+        ));
+    }
+
+    // ---- undoing a check-in ----
+
+    #[test]
+    fn undo_removes_only_todays_check_in_for_that_habit() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let reading = service.add_habit("Reading", None).unwrap();
+        let exercise = service.add_habit("Exercise", None).unwrap();
+        for day in [days_ago(2), days_ago(1), today()] {
+            service.check_in(reading.id, day).unwrap();
+        }
+        service.check_in(exercise.id, today()).unwrap();
+
+        assert!(service.undo_check_in(reading.id, today()).unwrap());
+
+        let reading_dates = service.habit_summary(reading.id, today()).unwrap().dates;
+        let exercise_dates = service.habit_summary(exercise.id, today()).unwrap().dates;
+        assert_eq!(reading_dates, [days_ago(2), days_ago(1)]);
+        assert_eq!(exercise_dates, [today()]);
+    }
+
+    #[test]
+    fn undo_without_a_check_in_today_changes_nothing() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        service.check_in(habit.id, days_ago(1)).unwrap();
+
+        assert!(!service.undo_check_in(habit.id, today()).unwrap());
+
+        let summary = service.habit_summary(habit.id, today()).unwrap();
+        assert_eq!(summary.dates, [days_ago(1)]);
+    }
+
+    #[test]
+    fn undoing_the_same_check_in_twice_is_harmless() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        service.check_in(habit.id, today()).unwrap();
+
+        assert!(service.undo_check_in(habit.id, today()).unwrap());
+        assert!(!service.undo_check_in(habit.id, today()).unwrap());
+        assert!(
+            service
+                .habit_summary(habit.id, today())
+                .unwrap()
+                .dates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn streaks_are_recalculated_after_undo() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        for day in [days_ago(2), days_ago(1), today()] {
+            service.check_in(habit.id, day).unwrap();
+        }
+        let before = service.habit_summary(habit.id, today()).unwrap();
+        assert_eq!((before.current_streak, before.longest_streak), (3, 3));
+
+        service.undo_check_in(habit.id, today()).unwrap();
+
+        // Yesterday still counts: today isn't over, so the streak is 2, not 0.
+        let after = service.habit_summary(habit.id, today()).unwrap();
+        assert!(!after.done_today);
+        assert_eq!((after.current_streak, after.longest_streak), (2, 2));
+    }
+
+    #[test]
+    fn undoing_the_only_check_in_leaves_no_streak() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        service.check_in(habit.id, today()).unwrap();
+
+        service.undo_check_in(habit.id, today()).unwrap();
+
+        let summary = service.habit_summary(habit.id, today()).unwrap();
+        assert_eq!((summary.current_streak, summary.longest_streak), (0, 0));
+    }
+
+    #[test]
+    fn duplicate_protection_still_works_after_undo() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        service.check_in(habit.id, today()).unwrap();
+        service.undo_check_in(habit.id, today()).unwrap();
+
+        assert!(service.check_in(habit.id, today()).unwrap());
+        assert!(!service.check_in(habit.id, today()).unwrap());
+
+        let row_count: i64 = database
+            .connection()
+            .query_row("SELECT COUNT(*) FROM habit_checkins", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(row_count, 1);
+    }
+
+    #[test]
+    fn undo_reports_missing_and_archived_habits() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        service.check_in(habit.id, today()).unwrap();
+        service.archive_habit(habit.id).unwrap();
+
+        assert!(matches!(
+            service.undo_check_in(42, today()),
+            Err(HabitError::NotFound(42))
+        ));
+        assert!(matches!(
+            service.undo_check_in(habit.id, today()),
+            Err(HabitError::Archived(_))
+        ));
+        // The archived habit's history was left alone.
+        let summary = service.habit_summary(habit.id, today()).unwrap();
+        assert_eq!(summary.dates, [today()]);
+    }
+
     // ---- history and statistics ----
+
+    #[test]
+    fn history_is_in_chronological_order_whatever_the_check_in_order() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        for day in [today(), days_ago(5), days_ago(2), days_ago(3)] {
+            service.check_in(habit.id, day).unwrap();
+        }
+
+        let summary = service.habit_summary(habit.id, today()).unwrap();
+
+        assert_eq!(
+            summary.dates,
+            [days_ago(5), days_ago(3), days_ago(2), today()]
+        );
+        assert_eq!(summary.current_streak, 1);
+        assert_eq!(summary.longest_streak, 2);
+    }
+
+    #[test]
+    fn history_of_a_habit_with_one_check_in() {
+        let database = test_database();
+        let service = HabitService::new(database.connection());
+        let habit = service.add_habit("Reading", None).unwrap();
+        service.check_in(habit.id, today()).unwrap();
+
+        let summary = service.habit_summary(habit.id, today()).unwrap();
+
+        assert_eq!(summary.dates, [today()]);
+        assert_eq!((summary.current_streak, summary.longest_streak), (1, 1));
+    }
 
     #[test]
     fn summary_reports_history_streaks_and_completion() {
@@ -333,7 +561,7 @@ mod tests {
         let tasks = TaskService::new(database.connection());
         let notes = NoteService::new(database.connection());
         let habits = HabitService::new(database.connection());
-        tasks.add_task("Study Rust").unwrap();
+        tasks.add_task("Study Rust", None).unwrap();
         tasks.complete_task(1).unwrap();
         notes.add_note("A note", None).unwrap();
         let tasks_before = tasks.list_tasks().unwrap();

@@ -52,16 +52,18 @@ impl<'a> HabitRepository<'a> {
             .optional()
     }
 
-    /// Marks the habit as archived and returns it, or `None` if it does not exist.
-    /// Archiving an archived habit changes nothing.
-    pub fn archive(&self, id: i64) -> rusqlite::Result<Option<Habit>> {
+    /// Archives (`true`) or restores (`false`) the habit and returns it, or
+    /// `None` if it does not exist. Setting the state it already has changes
+    /// nothing. Only the `archived` flag changes: the ID, name, creation time
+    /// and check-ins are untouched.
+    pub fn set_archived(&self, id: i64, archived: bool) -> rusqlite::Result<Option<Habit>> {
         self.connection
             .query_row(
                 "UPDATE habits
-                 SET archived = 1
+                 SET archived = ?2
                  WHERE id = ?1
                  RETURNING id, name, description, archived, created_at",
-                params![id],
+                params![id, archived],
                 habit_from_row,
             )
             .optional()
@@ -80,6 +82,19 @@ impl<'a> HabitRepository<'a> {
         )?;
 
         Ok(inserted_rows > 0)
+    }
+
+    /// Deletes the habit's check-in for exactly `date`, if there is one.
+    /// Returns `false` if there was nothing to delete. Both the habit and the
+    /// date must match, so other days and other habits are never touched.
+    pub fn delete_check_in(&self, habit_id: i64, date: NaiveDate) -> rusqlite::Result<bool> {
+        let deleted_rows = self.connection.execute(
+            "DELETE FROM habit_checkins
+             WHERE habit_id = ?1 AND completed_on = ?2",
+            params![habit_id, date],
+        )?;
+
+        Ok(deleted_rows > 0)
     }
 
     /// All dates the habit was checked in, oldest first.

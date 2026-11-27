@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
 
+use super::local_time;
 use crate::cli::HabitCommand;
 use crate::database::Database;
 use crate::models::{Habit, HabitSummary};
@@ -37,6 +38,15 @@ pub fn run(command: HabitCommand, database: &Database) -> Result<()> {
                 .context("Failed to load habit streak")?;
             print_check_in_result(&summary, newly_recorded, today);
         }
+        HabitCommand::Undo { id } => {
+            let removed = service
+                .undo_check_in(id, today)
+                .context("Failed to undo check-in")?;
+            let summary = service
+                .habit_summary(id, today)
+                .context("Failed to load habit streak")?;
+            print_undo_result(&summary, removed, today);
+        }
         HabitCommand::History { id } => {
             let summary = service
                 .habit_summary(id, today)
@@ -49,6 +59,15 @@ pub fn run(command: HabitCommand, database: &Database) -> Result<()> {
                 .context("Failed to archive habit")?;
             println!(
                 "Archived habit {}: {}. Its history is kept.",
+                habit.id, habit.name
+            );
+        }
+        HabitCommand::Unarchive { id } => {
+            let habit = service
+                .unarchive_habit(id)
+                .context("Failed to unarchive habit")?;
+            println!(
+                "Habit {} is active: {}. Its history is unchanged.",
                 habit.id, habit.name
             );
         }
@@ -74,7 +93,6 @@ fn print_habit_list(habits: &[Habit]) {
 fn print_habit_details(summary: &HabitSummary) {
     let habit = &summary.habit;
     let status = if habit.archived { "archived" } else { "active" };
-    let created = habit.created_at.with_timezone(&Local);
 
     println!("ID:             {}", habit.id);
     println!("Name:           {}", habit.name);
@@ -82,7 +100,7 @@ fn print_habit_details(summary: &HabitSummary) {
         println!("Description:    {description}");
     }
     println!("Status:         {status}");
-    println!("Created:        {}", created.format("%Y-%m-%d %H:%M"));
+    println!("Created:        {}", local_time(&habit.created_at));
     println!("Done today:     {}", yes_no(summary.done_today));
     println!("Current streak: {}", days(summary.current_streak));
     println!("Longest streak: {}", days(summary.longest_streak));
@@ -100,6 +118,16 @@ fn print_check_in_result(summary: &HabitSummary, newly_recorded: bool, today: Na
     println!("Current streak: {}", days(summary.current_streak));
 }
 
+fn print_undo_result(summary: &HabitSummary, removed: bool, today: NaiveDate) {
+    let name = &summary.habit.name;
+    if removed {
+        println!("Removed the check-in for \"{name}\" on {today}.");
+    } else {
+        println!("\"{name}\" has no check-in for {today}. Nothing changed.");
+    }
+    println!("Current streak: {}", days(summary.current_streak));
+}
+
 fn print_history(summary: &HabitSummary) {
     let name = &summary.habit.name;
     if summary.dates.is_empty() {
@@ -107,11 +135,12 @@ fn print_history(summary: &HabitSummary) {
         return;
     }
 
-    println!(
-        "\"{name}\" was done on {}, newest first:",
-        days(summary.dates.len())
-    );
-    for date in summary.dates.iter().rev() {
+    println!("History of \"{name}\", oldest first:");
+    println!("Check-ins:      {}", summary.dates.len());
+    println!("Current streak: {}", days(summary.current_streak));
+    println!("Longest streak: {}", days(summary.longest_streak));
+    println!();
+    for date in &summary.dates {
         println!("  {}", date.format("%Y-%m-%d  %a"));
     }
 }

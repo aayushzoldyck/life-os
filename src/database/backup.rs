@@ -18,14 +18,26 @@ impl Database {
             .map(PathBuf::from)
     }
 
-    /// A new, timestamped backup path in a `backups` folder next to the
-    /// database file, e.g. `...\LifeOS\backups\lifeos-backup-2026-11-27-20-15-00.db`.
-    pub fn default_backup_path(&self, now: NaiveDateTime) -> Result<PathBuf> {
-        let database_path = self
-            .file_path()
-            .context("An in-memory database has no default backup location")?;
-
-        Ok(default_backup_path_for(&database_path, now))
+    /// A new, timestamped backup path such as
+    /// `...\LifeOS\backups\lifeos-backup-2026-11-27-20-15-00.db`: in
+    /// `backup_dir` when one is configured, otherwise in a `backups` folder
+    /// next to the database file. `prefix` starts the file name.
+    pub fn default_backup_path(
+        &self,
+        backup_dir: Option<&Path>,
+        prefix: &str,
+        now: NaiveDateTime,
+    ) -> Result<PathBuf> {
+        let first_choice = match backup_dir {
+            Some(folder) => folder.join(backup_file_name(prefix, now)),
+            None => {
+                let database_path = self
+                    .file_path()
+                    .context("An in-memory database has no default backup location")?;
+                default_backup_path_for(&database_path, prefix, now)
+            }
+        };
+        Ok(first_unused(first_choice))
     }
 
     /// Writes a complete, consistent copy of the database to `destination`
@@ -102,17 +114,41 @@ impl Database {
     }
 }
 
-/// `<database folder>\backups\lifeos-backup-YYYY-MM-DD-HH-MM-SS.db`.
-fn default_backup_path_for(database_path: &Path, now: NaiveDateTime) -> PathBuf {
-    let file_name = format!("lifeos-backup-{}.db", now.format("%Y-%m-%d-%H-%M-%S"));
+/// `<database folder>\backups\<prefix>-YYYY-MM-DD-HH-MM-SS.db`.
+fn default_backup_path_for(database_path: &Path, prefix: &str, now: NaiveDateTime) -> PathBuf {
     let database_folder = database_path.parent().unwrap_or(Path::new(""));
 
-    database_folder.join("backups").join(file_name)
+    database_folder
+        .join("backups")
+        .join(backup_file_name(prefix, now))
+}
+
+/// `path` if nothing exists there yet, otherwise the first free one of
+/// `<name>-2.db`, `<name>-3.db`, ... so two backups made within the same
+/// second both succeed. (`backup_to` still refuses to overwrite, should
+/// another process take the name in between.)
+fn first_unused(path: PathBuf) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut candidate = path.clone();
+    let mut number = 2;
+    while candidate.exists() {
+        candidate = path.with_file_name(format!("{stem}-{number}.db"));
+        number += 1;
+    }
+    candidate
+}
+
+/// `<prefix>-YYYY-MM-DD-HH-MM-SS.db`.
+fn backup_file_name(prefix: &str, now: NaiveDateTime) -> String {
+    format!("{prefix}-{}.db", now.format("%Y-%m-%d-%H-%M-%S"))
 }
 
 /// True when both paths lead to the same existing file, even if they are
 /// spelled differently (e.g. different letter case, or `.` / `..` segments).
-fn is_same_file(first: &Path, second: &Path) -> bool {
+pub(super) fn is_same_file(first: &Path, second: &Path) -> bool {
     match (fs::canonicalize(first), fs::canonicalize(second)) {
         (Ok(first), Ok(second)) => first == second,
         _ => false,
@@ -165,8 +201,8 @@ mod tests {
         let notes = NoteService::new(database.connection());
         let habits = HabitService::new(database.connection());
 
-        tasks.add_task("Study Rust").unwrap();
-        tasks.add_task("Write tests").unwrap();
+        tasks.add_task("Study Rust", None).unwrap();
+        tasks.add_task("Write tests", None).unwrap();
         tasks.complete_task(1).unwrap();
         notes.add_note("Backup me", Some("Important")).unwrap();
         let reading = habits.add_habit("Reading", Some("20 pages")).unwrap();
@@ -330,7 +366,7 @@ mod tests {
 
         source.backup_to(&destination).unwrap();
         let tasks = TaskService::new(source.connection());
-        tasks.add_task("Added after backup").unwrap();
+        tasks.add_task("Added after backup", None).unwrap();
 
         assert_eq!(tasks.list_tasks().unwrap().len(), 3);
         let backup = Database::open(&destination).unwrap();
@@ -351,7 +387,7 @@ mod tests {
             .unwrap();
         let database_path = Path::new(r"C:\Users\me\AppData\Local\LifeOS\lifeos.db");
 
-        let backup_path = default_backup_path_for(database_path, now);
+        let backup_path = default_backup_path_for(database_path, "lifeos-backup", now);
 
         assert_eq!(
             backup_path,
@@ -367,7 +403,9 @@ mod tests {
         let source = populated_database(&directory);
         let now = Local::now().naive_local();
 
-        let backup_path = source.default_backup_path(now).unwrap();
+        let backup_path = source
+            .default_backup_path(None, "lifeos-backup", now)
+            .unwrap();
 
         let backups_folder = backup_path.parent().unwrap();
         assert_eq!(backups_folder.file_name().unwrap(), "backups");
@@ -380,12 +418,38 @@ mod tests {
     }
 
     #[test]
+    fn default_backup_path_never_reuses_an_existing_name() {
+        let directory = TempDirectory::new("backup-same-second");
+        let source = populated_database(&directory);
+        let now = Local::now().naive_local();
+        let backups = directory.path().join("backups");
+
+        let mut written = Vec::new();
+        for _ in 0..3 {
+            let path = source
+                .default_backup_path(Some(&backups), "lifeos-backup", now)
+                .unwrap();
+            written.push(source.backup_to(&path).unwrap());
+        }
+
+        let stem = backup_file_name("lifeos-backup", now).replace(".db", "");
+        assert_eq!(
+            written,
+            [
+                backups.join(format!("{stem}.db")),
+                backups.join(format!("{stem}-2.db")),
+                backups.join(format!("{stem}-3.db")),
+            ]
+        );
+    }
+
+    #[test]
     fn in_memory_database_has_no_default_backup_path() {
         let database = Database::in_memory().unwrap();
 
         assert!(
             database
-                .default_backup_path(Local::now().naive_local())
+                .default_backup_path(None, "lifeos-backup", Local::now().naive_local())
                 .is_err()
         );
     }

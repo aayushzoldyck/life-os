@@ -7,12 +7,28 @@ use clap::{Parser, Subcommand};
     name = "life",
     version,
     about = "personal command-line operating system",
-    long_about = "A local-first productivity application."
+    long_about = "A local-first productivity application.",
+    after_help = "Examples:\n  \
+        life today\n  \
+        life task add \"Study Rust\" --due tomorrow\n  \
+        life task list --overdue\n  \
+        life note search rust\n  \
+        life habit check 1\n  \
+        life backup\n\n\
+        Run `life config` to see which database and settings are in use."
 )]
 pub struct Cli {
     /// `None` when `life` is run with no subcommand.
     #[command(subcommand)]
     pub command: Option<Commands>,
+
+    /// Use this database file (overrides LIFEOS_DB and the config file)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub db: Option<PathBuf>,
+
+    /// Print diagnostic messages (paths, versions, steps) to stderr
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -44,6 +60,21 @@ pub enum Commands {
         /// [default: backups\lifeos-backup-<date>-<time>.db next to the database]
         path: Option<PathBuf>,
     },
+
+    /// Replace the current database with a backup (asks for confirmation)
+    #[command(long_about = "Replace the current database with a backup.\n\n\
+        The backup is checked first (SQLite integrity check, LifeOS schema). \
+        Then you are shown what it contains and asked to confirm. Before \
+        anything is replaced, the current database is saved as a new \
+        lifeos-pre-restore-<date>-<time>.db file in the backups folder, so a \
+        restore can always be undone by restoring that file.")]
+    Restore {
+        /// Backup file to restore from
+        path: PathBuf,
+    },
+
+    /// Show which database, config file and backups folder are used
+    Config,
 }
 
 #[derive(Subcommand, Debug)]
@@ -90,7 +121,14 @@ pub enum HabitCommand {
         id: i64,
     },
 
-    /// List every day a habit was done, newest first
+    /// Remove today's check-in (earlier days are never changed)
+    Undo {
+        /// ID of the habit
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+
+    /// List every day a habit was done, oldest first, with its streaks
     History {
         /// ID of the habit
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
@@ -100,6 +138,13 @@ pub enum HabitCommand {
     /// Archive a habit: hide it and stop check-ins, but keep its history
     Archive {
         /// ID of the habit to archive
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+
+    /// Restore an archived habit, with the same ID and full history
+    Unarchive {
+        /// ID of the habit to restore
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
     },
@@ -119,6 +164,12 @@ pub enum NoteCommand {
 
     /// List all notes
     List,
+
+    /// Find notes whose title or content contains the text (ignores letter case)
+    Search {
+        /// Text to look for (wrap in quotes if it contains spaces)
+        text: String,
+    },
 
     /// Show the full content of one note
     Show {
@@ -155,16 +206,65 @@ pub enum TaskCommand {
     Add {
         /// Task title (wrap in quotes if it contains spaces)
         title: String,
+
+        /// Due date: YYYY-MM-DD, "today" or "tomorrow"
+        #[arg(long, visible_alias = "due-date", value_name = "DATE")]
+        due: Option<String>,
     },
 
-    /// List all tasks
-    List,
+    /// List tasks (all of them unless a filter is given)
+    #[command(after_help = "Examples:\n  \
+        life task list --status pending\n  \
+        life task list --overdue\n  \
+        life task list --due-today\n  \
+        life task list --sort due")]
+    List {
+        /// Show only pending or only completed tasks
+        #[arg(long, value_enum, default_value_t = StatusFilter::All)]
+        status: StatusFilter,
+
+        /// Only pending tasks whose due date has passed
+        #[arg(long, conflicts_with_all = ["status", "due_today"])]
+        overdue: bool,
+
+        /// Only pending tasks due today
+        #[arg(long, conflicts_with = "status")]
+        due_today: bool,
+
+        /// Order of the list
+        #[arg(long, value_enum, default_value_t = SortOrder::Id)]
+        sort: SortOrder,
+    },
 
     /// Show the details of one task
     Show {
         /// ID of the task to show
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
+    },
+
+    /// Change a task's title and/or due date (keeps its done/pending state)
+    #[command(group(
+        clap::ArgGroup::new("change")
+            .required(true)
+            .multiple(true)
+            .args(["title", "due", "no_due"])
+    ))]
+    Edit {
+        /// ID of the task to edit
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+
+        /// New title (wrap in quotes if it contains spaces)
+        title: Option<String>,
+
+        /// New due date: YYYY-MM-DD, "today" or "tomorrow"
+        #[arg(long, visible_alias = "due-date", value_name = "DATE")]
+        due: Option<String>,
+
+        /// Remove the due date
+        #[arg(long, conflicts_with = "due")]
+        no_due: bool,
     },
 
     /// Mark a task as done
@@ -174,12 +274,36 @@ pub enum TaskCommand {
         id: i64,
     },
 
-    /// Delete a task permanently
+    /// Mark a done task as pending again
+    Undo {
+        /// ID of the task to reopen
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+
+    /// Delete a task permanently (asks for confirmation)
     Delete {
         /// ID of the task to delete
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
     },
+}
+
+/// `task list --status`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusFilter {
+    All,
+    Pending,
+    Completed,
+}
+
+/// `task list --sort`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortOrder {
+    /// Creation order
+    Id,
+    /// Earliest due date first, tasks without one last
+    Due,
 }
 
 #[cfg(test)]
@@ -201,7 +325,12 @@ mod tests {
             .map(|sub| sub.get_name())
             .collect();
 
-        assert_eq!(names, ["today", "task", "note", "habit", "stats", "backup"]);
+        assert_eq!(
+            names,
+            [
+                "today", "task", "note", "habit", "stats", "backup", "restore", "config"
+            ]
+        );
     }
 
     #[test]
@@ -230,6 +359,36 @@ mod tests {
 
         let cli = Cli::try_parse_from(["life", "backup"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Backup { path: None })));
+    }
+
+    #[test]
+    fn task_list_filters_conflict_where_they_would_contradict() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["life", "task", "list"].iter().chain(args).copied())
+        };
+
+        assert!(parse(&["--status", "pending", "--sort", "due"]).is_ok());
+        assert!(parse(&["--overdue"]).is_ok());
+        assert!(parse(&["--due-today"]).is_ok());
+        assert!(parse(&["--overdue", "--due-today"]).is_err());
+        assert!(parse(&["--overdue", "--status", "completed"]).is_err());
+        assert!(parse(&["--due-today", "--status", "all"]).is_err());
+        assert!(parse(&["--status", "done"]).is_err());
+    }
+
+    #[test]
+    fn task_edit_needs_at_least_one_change() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["life", "task", "edit", "1"].iter().chain(args).copied())
+        };
+
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["New title"]).is_ok());
+        assert!(parse(&["--due", "2026-12-01"]).is_ok());
+        assert!(parse(&["--due-date", "2026-12-01"]).is_ok());
+        assert!(parse(&["--no-due"]).is_ok());
+        assert!(parse(&["Title", "--due", "today"]).is_ok());
+        assert!(parse(&["--due", "today", "--no-due"]).is_err());
     }
 
     #[test]

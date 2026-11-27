@@ -7,7 +7,8 @@ use chrono::{Datelike, Days, Months, NaiveDate};
 use rusqlite::Connection;
 
 use crate::models::{
-    DailyDashboard, HabitPeriodResult, HabitStatus, HabitSummary, PeriodReport, Ratio, TaskCounts,
+    DailyDashboard, HabitPeriodResult, HabitStatus, HabitSummary, PeriodReport, Ratio,
+    TaskActivity, TaskCounts,
 };
 use crate::repositories::{HabitRepository, TaskRepository};
 use crate::services::habit_stats;
@@ -30,9 +31,11 @@ impl<'a> ReportService<'a> {
         }
     }
 
-    /// Data for `life today`: three small queries, whatever the history size.
+    /// Data for `life today`: five small queries, whatever the history size.
     pub fn daily_dashboard(&self, today: NaiveDate) -> rusqlite::Result<DailyDashboard> {
         let tasks = self.tasks.counts()?;
+        let tasks_today = self.tasks.activity_between(today, today)?;
+        let (tasks_due_today, tasks_overdue) = self.tasks.due_counts(today)?;
         let done_today = self.habits.habit_ids_checked_in_on(today)?;
 
         let habits = self
@@ -48,6 +51,9 @@ impl<'a> ReportService<'a> {
         Ok(DailyDashboard {
             date: today,
             tasks,
+            tasks_today,
+            tasks_due_today,
+            tasks_overdue,
             habits,
         })
     }
@@ -57,13 +63,13 @@ impl<'a> ReportService<'a> {
         self.tasks.counts()
     }
 
-    /// Counts for tasks created between `start` and `end` (inclusive).
-    pub fn tasks_created_between(
+    /// Tasks created and tasks completed between `start` and `end` (inclusive).
+    pub fn task_activity_between(
         &self,
         start: NaiveDate,
         end: NaiveDate,
-    ) -> rusqlite::Result<TaskCounts> {
-        self.tasks.counts_created_between(start, end)
+    ) -> rusqlite::Result<TaskActivity> {
+        self.tasks.activity_between(start, end)
     }
 
     /// Streaks and completion for every active habit, using two queries
@@ -97,7 +103,8 @@ impl<'a> ReportService<'a> {
         end: NaiveDate,
         today: NaiveDate,
     ) -> rusqlite::Result<PeriodReport> {
-        let tasks_created = self.tasks.counts_created_between(start, end)?;
+        let tasks = self.tasks.activity_between(start, end)?;
+        let tasks_pending_now = self.tasks.counts()?.pending();
 
         let habits = self
             .habit_summaries(today)?
@@ -120,7 +127,8 @@ impl<'a> ReportService<'a> {
             start,
             end,
             today,
-            tasks_created,
+            tasks,
+            tasks_pending_now,
             habits,
         })
     }
@@ -153,9 +161,9 @@ pub fn combined_completion(summaries: &[HabitSummary]) -> Ratio {
 mod tests {
     use super::*;
     use crate::database::Database;
-    use crate::database::test_support::backdate_habit;
+    use crate::database::test_support::{backdate_habit, set_task_times};
     use crate::services::{HabitService, TaskService};
-    use chrono::Local;
+    use chrono::{Local, NaiveDateTime};
 
     fn test_database() -> Database {
         Database::in_memory().expect("in-memory database should open")
@@ -239,25 +247,26 @@ mod tests {
         assert_eq!(reports.task_counts().unwrap(), TaskCounts::default());
         assert!(summaries.is_empty());
         assert_eq!(combined_completion(&summaries).percent(), None);
-        assert_eq!(report.tasks_created, TaskCounts::default());
+        assert_eq!(report.tasks, TaskActivity::default());
+        assert_eq!(report.tasks_pending_now, 0);
         assert!(report.habits.is_empty());
         assert_eq!(report.habit_completion().percent(), None);
     }
 
     #[test]
-    fn task_statistics_count_all_and_created_in_period() {
+    fn task_statistics_count_all_and_activity_in_period() {
         let database = test_database();
         let tasks = TaskService::new(database.connection());
-        tasks.add_task("A").unwrap();
-        tasks.add_task("B").unwrap();
-        tasks.add_task("C").unwrap();
+        tasks.add_task("A", None).unwrap();
+        tasks.add_task("B", None).unwrap();
+        tasks.add_task("C", None).unwrap();
         tasks.complete_task(2).unwrap();
         let reports = ReportService::new(database.connection());
 
         let all = reports.task_counts().unwrap();
-        let created_today = reports.tasks_created_between(today(), today()).unwrap();
-        let created_yesterday = reports
-            .tasks_created_between(days_ago(1), days_ago(1))
+        let activity_today = reports.task_activity_between(today(), today()).unwrap();
+        let activity_yesterday = reports
+            .task_activity_between(days_ago(1), days_ago(1))
             .unwrap();
 
         assert_eq!(
@@ -268,8 +277,14 @@ mod tests {
             }
         );
         assert_eq!(all.completion().percent(), Some(33));
-        assert_eq!(created_today, all);
-        assert_eq!(created_yesterday, TaskCounts::default());
+        assert_eq!(
+            activity_today,
+            TaskActivity {
+                created: 3,
+                completed: 1
+            }
+        );
+        assert_eq!(activity_yesterday, TaskActivity::default());
     }
 
     #[test]
@@ -311,7 +326,7 @@ mod tests {
         let database = test_database();
         let habits = HabitService::new(database.connection());
         let tasks = TaskService::new(database.connection());
-        tasks.add_task("New task").unwrap();
+        tasks.add_task("New task", None).unwrap();
         let reading = habits.add_habit("Reading", None).unwrap();
         let exercise = habits.add_habit("Exercise", None).unwrap();
         backdate_habit(&database, reading.id, 10); // existed all period
@@ -331,12 +346,13 @@ mod tests {
 
         assert_eq!((report.start, report.end), (start, end));
         assert_eq!(
-            report.tasks_created,
-            TaskCounts {
-                total: 1,
+            report.tasks,
+            TaskActivity {
+                created: 1,
                 completed: 0
             }
         );
+        assert_eq!(report.tasks_pending_now, 1);
         assert_eq!(report.habits[0].name, "Reading");
         assert_eq!(report.habits[0].completion, Ratio { done: 3, total: 7 });
         assert_eq!(report.habits[1].name, "Exercise");
@@ -369,7 +385,206 @@ mod tests {
         assert!(month_start <= today() && today() <= month_end);
     }
 
+    // ---- task completion dates in reports ----
+
+    /// A local date-time, e.g. `local("2026-11-29 23:30")`.
+    fn local(text: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").expect("test times are valid")
+    }
+
+    fn activity(created: usize, completed: usize) -> TaskActivity {
+        TaskActivity { created, completed }
+    }
+
+    /// Five tasks around the week of Mon 2026-11-23 .. Sun 2026-11-29 and the
+    /// end of November, with times close to local midnight.
+    fn tasks_around_month_end(database: &Database) {
+        let tasks = TaskService::new(database.connection());
+        for title in ["Old", "Pending", "Late Sunday", "Month end", "Undone"] {
+            tasks.add_task(title, None).unwrap();
+        }
+        // 1: created in October, completed mid-week.
+        set_task_times(
+            database,
+            1,
+            local("2026-10-15 12:00"),
+            Some(local("2026-11-25 12:00")),
+        );
+        // 2: created mid-week, still pending.
+        set_task_times(database, 2, local("2026-11-24 09:00"), None);
+        // 3: created late Sunday, completed just after midnight on Monday.
+        set_task_times(
+            database,
+            3,
+            local("2026-11-29 23:30"),
+            Some(local("2026-11-30 00:30")),
+        );
+        // 4: created on the last evening of November, completed on 1 December.
+        set_task_times(
+            database,
+            4,
+            local("2026-11-30 23:00"),
+            Some(local("2026-12-01 00:15")),
+        );
+        // 5: completed mid-week, then undone.
+        set_task_times(
+            database,
+            5,
+            local("2026-11-25 10:00"),
+            Some(local("2026-11-26 10:00")),
+        );
+        tasks.undo_task(5).unwrap();
+    }
+
+    #[test]
+    fn weekly_task_activity_uses_completion_dates_not_creation_dates() {
+        let database = test_database();
+        tasks_around_month_end(&database);
+        let reports = ReportService::new(database.connection());
+
+        let (start, end) = week_range(date("2026-11-27"));
+        let this_week = reports.task_activity_between(start, end).unwrap();
+
+        // Created: Pending, Late Sunday, Undone. Completed: only Old, which
+        // was created in October; Late Sunday finished on Monday (next week),
+        // and Undone no longer counts.
+        assert_eq!((start, end), (date("2026-11-23"), date("2026-11-29")));
+        assert_eq!(this_week, activity(3, 1));
+    }
+
+    #[test]
+    fn each_completion_is_counted_in_exactly_one_week() {
+        let database = test_database();
+        tasks_around_month_end(&database);
+        let reports = ReportService::new(database.connection());
+
+        let weeks = [date("2026-11-20"), date("2026-11-27"), date("2026-12-02")];
+        let completed: Vec<usize> = weeks
+            .iter()
+            .map(|day| {
+                let (start, end) = week_range(*day);
+                reports.task_activity_between(start, end).unwrap().completed
+            })
+            .collect();
+
+        // Week of 16th: none. Week of 23rd: Old. Week of 30th: Late Sunday and
+        // Month end. Total 3 = the three tasks that are completed now.
+        assert_eq!(completed, [0, 1, 2]);
+        assert_eq!(reports.task_counts().unwrap().completed, 3);
+    }
+
+    #[test]
+    fn monthly_task_activity_respects_month_boundaries() {
+        let database = test_database();
+        tasks_around_month_end(&database);
+        let reports = ReportService::new(database.connection());
+
+        let activity_in = |day: &str| {
+            let (start, end) = month_range(date(day));
+            reports.task_activity_between(start, end).unwrap()
+        };
+
+        // October: Old was created. November: four created; completed are Old
+        // (25th) and Late Sunday (30th, 00:30). December: Month end completed.
+        assert_eq!(activity_in("2026-10-10"), activity(1, 0));
+        assert_eq!(activity_in("2026-11-10"), activity(4, 2));
+        assert_eq!(activity_in("2026-12-10"), activity(0, 1));
+    }
+
+    #[test]
+    fn empty_period_has_no_task_activity() {
+        let database = test_database();
+        tasks_around_month_end(&database);
+        let reports = ReportService::new(database.connection());
+
+        let (start, end) = week_range(date("2026-06-10"));
+        let report = reports
+            .period_report(start, end, date("2026-06-10"))
+            .unwrap();
+
+        assert_eq!(report.tasks, TaskActivity::default());
+        // Pending right now: Pending and Undone, regardless of the period.
+        assert_eq!(report.tasks_pending_now, 2);
+    }
+
     // ---- daily dashboard ----
+
+    #[test]
+    fn dashboard_separates_created_today_from_completed_today() {
+        let database = test_database();
+        let tasks = TaskService::new(database.connection());
+        let now = Local::now().naive_local();
+        let three_days_ago = now - chrono::Duration::days(3);
+        let two_days_ago = now - chrono::Duration::days(2);
+        for title in [
+            "Created today",
+            "Done today",
+            "Done earlier",
+            "Old, done today",
+        ] {
+            tasks.add_task(title, None).unwrap();
+        }
+        // 1: created today, still pending (left as added).
+        // 2: created and completed today.
+        tasks.complete_task(2).unwrap();
+        // 3: created and completed on earlier days.
+        set_task_times(&database, 3, three_days_ago, Some(two_days_ago));
+        // 4: created three days ago, completed today.
+        set_task_times(&database, 4, three_days_ago, None);
+        tasks.complete_task(4).unwrap();
+
+        let dashboard = ReportService::new(database.connection())
+            .daily_dashboard(today())
+            .unwrap();
+
+        assert_eq!(
+            dashboard.tasks,
+            TaskCounts {
+                total: 4,
+                completed: 3
+            }
+        );
+        assert_eq!(dashboard.tasks.pending(), 1);
+        assert_eq!(dashboard.tasks_today, activity(2, 2));
+    }
+
+    #[test]
+    fn dashboard_does_not_count_a_completion_that_was_undone() {
+        let database = test_database();
+        let tasks = TaskService::new(database.connection());
+        tasks.add_task("Changed my mind", None).unwrap();
+        tasks.complete_task(1).unwrap();
+        tasks.undo_task(1).unwrap();
+
+        let dashboard = ReportService::new(database.connection())
+            .daily_dashboard(today())
+            .unwrap();
+
+        assert_eq!(dashboard.tasks.completed, 0);
+        assert_eq!(dashboard.tasks_today, activity(1, 0));
+    }
+
+    #[test]
+    fn dashboard_counts_pending_tasks_due_today_and_overdue() {
+        let database = test_database();
+        let tasks = TaskService::new(database.connection());
+        let day = |offset: i64| today().checked_add_signed(chrono::Duration::days(offset));
+        tasks.add_task("Due today", day(0)).unwrap();
+        tasks.add_task("Due today, done", day(0)).unwrap();
+        tasks.add_task("Overdue", day(-3)).unwrap();
+        tasks.add_task("Overdue, done", day(-1)).unwrap();
+        tasks.add_task("Later", day(2)).unwrap();
+        tasks.add_task("Undated", None).unwrap();
+        tasks.complete_task(2).unwrap();
+        tasks.complete_task(4).unwrap();
+
+        let dashboard = ReportService::new(database.connection())
+            .daily_dashboard(today())
+            .unwrap();
+
+        assert_eq!(dashboard.tasks_due_today, 1);
+        assert_eq!(dashboard.tasks_overdue, 1);
+    }
 
     #[test]
     fn dashboard_of_empty_database_has_no_data() {
@@ -380,6 +595,7 @@ mod tests {
 
         assert_eq!(dashboard.date, today());
         assert_eq!(dashboard.tasks, TaskCounts::default());
+        assert_eq!(dashboard.tasks_today, TaskActivity::default());
         assert!(dashboard.habits.is_empty());
         assert_eq!(dashboard.tasks.completion().percent(), None);
         assert_eq!(dashboard.habits_done().percent(), None);
@@ -390,7 +606,7 @@ mod tests {
         let database = test_database();
         let tasks = TaskService::new(database.connection());
         for title in ["A", "B", "C", "D", "E"] {
-            tasks.add_task(title).unwrap();
+            tasks.add_task(title, None).unwrap();
         }
         tasks.complete_task(1).unwrap();
         tasks.complete_task(4).unwrap();

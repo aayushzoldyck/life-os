@@ -38,6 +38,24 @@ impl<'a> NoteRepository<'a> {
         notes.collect()
     }
 
+    /// Notes whose title or content contains `text`, oldest first.
+    ///
+    /// SQLite's `LIKE` ignores letter case for ASCII letters only (`rust`
+    /// finds `Rust`, but `ä` does not find `Ä`). `%`, `_` and `\` in `text`
+    /// are escaped, so they match themselves instead of acting as wildcards.
+    pub fn search(&self, text: &str) -> rusqlite::Result<Vec<Note>> {
+        let pattern = format!("%{}%", escape_like(text));
+        let mut statement = self.connection.prepare(
+            r"SELECT id, title, content, created_at, updated_at
+              FROM notes
+              WHERE title LIKE ?1 ESCAPE '\' OR content LIKE ?1 ESCAPE '\'
+              ORDER BY id",
+        )?;
+
+        let notes = statement.query_map(params![pattern], note_from_row)?;
+        notes.collect()
+    }
+
     /// Returns the note with the given ID, or `None` if it does not exist.
     pub fn get(&self, id: i64) -> rusqlite::Result<Option<Note>> {
         self.connection
@@ -83,6 +101,18 @@ impl<'a> NoteRepository<'a> {
 
         Ok(deleted_rows > 0)
     }
+}
+
+/// Escapes the `LIKE` wildcards `%` and `_` (and the escape character `\`).
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// Converts one database row into a `Note`.

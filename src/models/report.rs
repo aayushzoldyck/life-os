@@ -64,6 +64,19 @@ impl TaskCounts {
     }
 }
 
+/// What happened to tasks during a range of days. A task created in one
+/// period and completed in another counts in each period for that event.
+///
+/// Deliberately has no percentage: "completed" includes tasks created
+/// before the period, so completed / created would be misleading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskActivity {
+    /// Tasks created during the period.
+    pub created: usize,
+    /// Tasks completed during the period (and still completed now).
+    pub completed: usize,
+}
+
 /// Everything known about one habit's check-ins, as of a given day.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HabitSummary {
@@ -88,7 +101,14 @@ pub struct HabitStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyDashboard {
     pub date: NaiveDate,
+    /// All tasks, whenever they were created.
     pub tasks: TaskCounts,
+    /// Tasks created and completed on `date`.
+    pub tasks_today: TaskActivity,
+    /// Pending tasks due on `date`.
+    pub tasks_due_today: usize,
+    /// Pending tasks due before `date`.
+    pub tasks_overdue: usize,
     /// Active habits only.
     pub habits: Vec<HabitStatus>,
 }
@@ -119,8 +139,10 @@ pub struct PeriodReport {
     pub end: NaiveDate,
     /// The day the report was made; days after it are not counted.
     pub today: NaiveDate,
-    /// Tasks created during the period, and how many of those are done.
-    pub tasks_created: TaskCounts,
+    /// Tasks created and tasks completed during the period.
+    pub tasks: TaskActivity,
+    /// Tasks pending right now (not tied to the period).
+    pub tasks_pending_now: usize,
     pub habits: Vec<HabitPeriodResult>,
 }
 
