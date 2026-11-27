@@ -259,18 +259,40 @@ src/database/       Opening SQLite, foreign keys, migrations
 ## Testing
 
 ```powershell
-cargo test
+cargo test                  # everything: unit tests, then integration tests
+cargo test --bins           # unit tests only
+cargo test --test cli       # end-to-end CLI tests only
+cargo test --test cli note  # only the CLI tests with "note" in their name
 ```
 
-The tests use in-memory SQLite databases, plus temporary files in the
-system temp folder that are deleted afterwards. They never touch your real
-`lifeos.db`.
+There are two kinds of tests:
+
+- **Unit tests** live next to the code (`#[cfg(test)]` modules in `src/`).
+  They test services, repositories, streak and date logic, migrations,
+  backups and the clap command definition directly. They use in-memory
+  SQLite databases or temporary files.
+- **Integration tests** are in `tests/cli.rs`.
+  - They run the **real compiled `lifeos` executable** as a separate process, the way you would from PowerShell.
+  - They check its exit code, its output and the resulting database file.
+  - Every command is a new process, so persistence between runs is tested too.
+  - They cover every command: tasks, notes (including the delete confirmation, by typing answers into the process), habits, `today`, all `stats` reports, `backup`, and database selection through `LIFEOS_DB`.
+
+How the integration tests stay isolated:
+
+- **A private folder per test:** each test creates its own temporary folder in the system temp directory, and deletes it afterwards (even if the test fails). Tests never share a database, so they can run in parallel and in any order.
+- **Both locations point at that folder:** each child process gets `LIFEOS_DB` (the test database) *and* `LOCALAPPDATA` (a stand-in default location) pointing inside the test's folder. Even if `LIFEOS_DB` handling broke, a test still couldn't reach your real data.
+- **The test process itself is never changed:** environment variables are set only on the child process, never on the test process.
+
+**Automated tests never use your real `%LOCALAPPDATA%\LifeOS\lifeos.db`,
+and never create backups next to it.**
 
 The full check used before each change:
 
 ```powershell
 cargo fmt --check
+cargo check
 cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```

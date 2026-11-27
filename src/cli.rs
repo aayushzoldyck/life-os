@@ -181,3 +181,69 @@ pub enum TaskCommand {
         id: i64,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_definition_is_valid() {
+        // Clap's own consistency checks (duplicate flags, bad defaults, ...).
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn all_top_level_commands_are_registered() {
+        let command = Cli::command();
+        let names: Vec<&str> = command
+            .get_subcommands()
+            .map(|sub| sub.get_name())
+            .collect();
+
+        assert_eq!(names, ["today", "task", "note", "habit", "stats", "backup"]);
+    }
+
+    #[test]
+    fn subcommands_parse_into_the_expected_values() {
+        let cli = Cli::try_parse_from(["life", "task", "show", "7"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Task(TaskCommand::Show { id: 7 }))
+        ));
+
+        let cli =
+            Cli::try_parse_from(["life", "note", "edit", "3", "Body", "--title", "T"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Note(NoteCommand::Edit { id: 3, ref content, title: Some(ref title) }))
+                if content == "Body" && title == "T"
+        ));
+
+        let cli = Cli::try_parse_from(["life", "stats", "weekly"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Stats {
+                report: Some(StatsCommand::Weekly)
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["life", "backup"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::Backup { path: None })));
+    }
+
+    #[test]
+    fn invalid_ids_are_rejected_by_the_parser() {
+        for bad_id in ["0", "-1", "abc", "1.5"] {
+            let result = Cli::try_parse_from(["life", "habit", "check", bad_id]);
+            assert!(result.is_err(), "id {bad_id:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn missing_required_arguments_are_rejected() {
+        assert!(Cli::try_parse_from(["life", "task", "add"]).is_err());
+        assert!(Cli::try_parse_from(["life", "note", "edit", "1"]).is_err());
+        assert!(Cli::try_parse_from(["life", "task"]).is_err());
+    }
+}
