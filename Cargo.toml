@@ -1,9 +1,12 @@
 [package]
 name = "lifeos"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # rusqlite 0.43 requires Rust 1.89; the code itself needs 1.88 (let-chains).
 rust-version = "1.89"
+description = "A local-first personal productivity CLI for tasks, notes and daily habits, stored in a single SQLite file"
+license = "MIT"
+repository = "https://github.com/aayushzoldyck/life-os.git"
 
 # The command is called `life`; the package keeps the name `lifeos`.
 [[bin]]

@@ -603,3 +603,11 @@ cargo build --release
 - **Backups:** there is no export, import or sync, and old backups and restore safety copies are never pruned automatically.
 - **Config:** only `database` and `backup_dir` can be set. Date and time display is fixed (`YYYY-MM-DD HH:MM`, local time).
 - **Time zone changes:** dates use your computer's time zone. If the time zone changes, past check-ins keep the dates they were recorded with.
+
+## License
+
+LifeOS is released under the [MIT License](LICENSE).
+Copyright (c) 2026 Aayush Joshi.
+
+Third-party components included in the Windows executable are listed, with
+their license notices, in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

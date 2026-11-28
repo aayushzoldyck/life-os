@@ -1,0 +1,6 @@
+# Link the C runtime statically so `life.exe` runs without the separately
+# installed Visual C++ Redistributable (VCRUNTIME140.dll etc.).
+# Scoped to the MSVC target only: other targets (e.g. Linux glibc, where
+# +crt-static changes linking very differently) keep their defaults.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
